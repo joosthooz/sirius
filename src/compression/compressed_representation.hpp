@@ -30,6 +30,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -58,9 +59,28 @@ struct compressed_device_blob;  // defined in device_compressed_blob.hpp
 /// the pool when the last owner drops.
 struct pinned_compressed_blob {
   std::vector<std::uint8_t> header;
+  /// The payload, or its first part when it is held in several.
   cucascade::memory::fixed_size_host_memory_resource::fixed_multiple_blocks_allocation payload;
   std::uint64_t payload_bytes = 0;
+  /// The payload's later parts, in order, each holding the payload's bytes from its offset on.
+  std::vector<
+    std::pair<std::uint64_t,
+              cucascade::memory::fixed_size_host_memory_resource::fixed_multiple_blocks_allocation>>
+    more_payload;
 };
+
+/// Add to @p batch the copies of @p size bytes of @p blob's payload at logical byte offset
+/// @p offset into @p dst_device.
+void add_pinned_payload_to_device(cuda::device_copy_batch& batch,
+                                  pinned_compressed_blob const& blob,
+                                  std::uint64_t offset,
+                                  void* dst_device,
+                                  std::size_t size);
+
+/// Call @p fn(data, size) for the spans of @p blob's payload in order.
+void for_each_pinned_payload_span(
+  pinned_compressed_blob const& blob,
+  std::function<void(std::byte const* data, std::size_t size)> const& fn);
 
 /// Per-column byte footprints recorded at pin time, one entry per column of the
 /// chunk, so a projection can report exact sizes instead of scaling the totals.
@@ -164,9 +184,7 @@ class compressed_host_representation : public simpatico_compressed_representatio
 
   /// Returns the logical (uncompressed) data size.
   [[nodiscard]] std::size_t get_uncompressed_data_size_in_bytes() const override
-  {
-    return _uncompressed_bytes;
-  }
+  { return _uncompressed_bytes; }
 
   /// Clone shares the same backing blob (increments shared ownership).
   [[nodiscard]] std::unique_ptr<cucascade::idata_representation> clone(
@@ -190,25 +208,22 @@ class compressed_host_representation : public simpatico_compressed_representatio
   /// The structural header bytes (fed to read_compressed_table_from_memory).
   [[nodiscard]] std::span<const std::uint8_t> header() const noexcept { return _blob->header; }
 
-  /// The pinned payload holding every compressed leaf buffer, concatenated.
+  /// The pinned payload holding every compressed leaf buffer, concatenated, or its first part.
   [[nodiscard]] const cucascade::memory::fixed_size_host_memory_resource::
     multiple_blocks_allocation&
     payload() const noexcept
-  {
-    return *_blob->payload;
-  }
+  { return *_blob->payload; }
+
+  /// The pinned chunk: its header and payload.
+  [[nodiscard]] pinned_compressed_blob const& blob() const noexcept { return *_blob; }
 
   [[nodiscard]] const std::vector<std::string>& column_names() const noexcept
-  {
-    return _column_names;
-  }
+  { return _column_names; }
   [[nodiscard]] std::int64_t num_rows() const noexcept override { return _num_rows; }
 
   /// Column indices to project during decompression (nullopt = all columns).
   [[nodiscard]] const std::optional<std::vector<std::size_t>>& selected_indices() const noexcept
-  {
-    return _selected_indices;
-  }
+  { return _selected_indices; }
 
   /// Attach the scan whose filter this projection decodes under.
   ///
@@ -217,24 +232,18 @@ class compressed_host_representation : public simpatico_compressed_representatio
   /// query, never of the shared pinned chunk. One carrier for the whole
   /// request, so a clone copies a pointer and nothing can be forgotten.
   void set_pushdown_scan(std::shared_ptr<const decompression_pushdown_scan> scan)
-  {
-    _pushdown_scan = std::move(scan);
-  }
+  { _pushdown_scan = std::move(scan); }
 
   /// The attached scan, or null when the columns decompress unfiltered.
   [[nodiscard]] std::shared_ptr<const decompression_pushdown_scan> const& pushdown_scan()
     const noexcept
-  {
-    return _pushdown_scan;
-  }
+  { return _pushdown_scan; }
 
   /// Same freshly-projected-only ownership rule as the pushdown setter above.
   void set_visibility_mask(decode_visibility_mask mask) { _visibility_mask = std::move(mask); }
 
   [[nodiscard]] const decode_visibility_mask& visibility_mask() const noexcept
-  {
-    return _visibility_mask;
-  }
+  { return _visibility_mask; }
 
  private:
   /// Construct a projection sharing the same backing blob.
@@ -303,9 +312,7 @@ class compressed_device_representation : public simpatico_compressed_representat
   [[nodiscard]] std::size_t get_size_in_bytes() const override { return _compressed_bytes; }
 
   [[nodiscard]] std::size_t get_uncompressed_data_size_in_bytes() const override
-  {
-    return _uncompressed_bytes;
-  }
+  { return _uncompressed_bytes; }
 
   /// Clone shares the same cached table (increments shared ownership).
   [[nodiscard]] std::unique_ptr<cucascade::idata_representation> clone(
@@ -326,15 +333,11 @@ class compressed_device_representation : public simpatico_compressed_representat
   [[nodiscard]] const compressed_device_blob* blob() const noexcept { return _blob.get(); }
 
   [[nodiscard]] const std::vector<std::string>& column_names() const noexcept
-  {
-    return _column_names;
-  }
+  { return _column_names; }
   [[nodiscard]] std::int64_t num_rows() const noexcept override { return _num_rows; }
 
   [[nodiscard]] const std::optional<std::vector<std::size_t>>& selected_indices() const noexcept
-  {
-    return _selected_indices;
-  }
+  { return _selected_indices; }
 
   /// Attach the scan whose filter this projection decodes under.
   ///
@@ -343,24 +346,18 @@ class compressed_device_representation : public simpatico_compressed_representat
   /// query, never of the shared pinned chunk. One carrier for the whole
   /// request, so a clone copies a pointer and nothing can be forgotten.
   void set_pushdown_scan(std::shared_ptr<const decompression_pushdown_scan> scan)
-  {
-    _pushdown_scan = std::move(scan);
-  }
+  { _pushdown_scan = std::move(scan); }
 
   /// The attached scan, or null when the columns decompress unfiltered.
   [[nodiscard]] std::shared_ptr<const decompression_pushdown_scan> const& pushdown_scan()
     const noexcept
-  {
-    return _pushdown_scan;
-  }
+  { return _pushdown_scan; }
 
   /// Same freshly-projected-only ownership rule as the pushdown setter above.
   void set_visibility_mask(decode_visibility_mask mask) { _visibility_mask = std::move(mask); }
 
   [[nodiscard]] const decode_visibility_mask& visibility_mask() const noexcept
-  {
-    return _visibility_mask;
-  }
+  { return _visibility_mask; }
 
  private:
   compressed_device_representation(cucascade::memory::memory_space& memory_space,
