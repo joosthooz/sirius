@@ -24,9 +24,11 @@
 #include "codegen/util/nvtx.hpp"
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/strings/strings_column_view.hpp>
 
 #include <cuda_runtime.h>
 
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -125,6 +127,27 @@ cudf::column_view const* find_named_channel(std::vector<compressible_output> con
     if (c.name == name) return &c.view;
   }
   return nullptr;
+}
+
+// str_split's {offsets, chars} as views into a compact, non-empty STRING @p column, or an empty
+// map when it needs the copying compressor (sliced, empty, or chars beyond a UINT8 column).
+std::unordered_map<std::string, cudf::column_view> borrow_str_split_channels(
+  cudf::column_view column, ::cuda::stream_ref stream)
+{
+  if (column.type().id() != cudf::type_id::STRING || column.size() == 0 || column.offset() != 0) {
+    return {};
+  }
+  cudf::strings_column_view const scv(column);
+  if (scv.offsets().size() != column.size() + 1) return {};
+  std::int64_t const chars_bytes = scv.chars_size(stream);
+  if (chars_bytes <= 0 || chars_bytes > std::numeric_limits<cudf::size_type>::max()) return {};
+  return {{"offsets", scv.offsets()},
+          {"chars",
+           cudf::column_view(cudf::data_type{cudf::type_id::UINT8},
+                             static_cast<cudf::size_type>(chars_bytes),
+                             scv.chars_begin(stream),
+                             nullptr,
+                             0)}};
 }
 
 // Forward, pre-order recursion over the PlanTree keyed by column path. The
@@ -494,47 +517,55 @@ void CompressWalk::emit_generic_node(NodeId n, cudf::column_view col)
     return;
   }
 
-  // For identity compressor on keys_chars, convert to UINT8 first.
-  cudf::column_view col_to_compress = col;
-  std::unique_ptr<cudf::column> temp_col;
-  if (node.op == "identity" && is_keys_chars_path(path)) {
-    temp_col = copy_column_view_as_uint8(col, stream, mr);
-    if (!temp_col) {
-      set_error("failed to convert keys_chars to UINT8");
+  // The column input outlives the walk, so str_split on it can hand its consumers views of the
+  // input's own buffers instead of copying them into a rep.
+  std::unique_ptr<compressed_representation> repr;
+  std::unordered_map<std::string, cudf::column_view> output_by_name;
+  if (node.op == "str_split" && input_val == ValueId{0, 0} && !node.output_names.empty()) {
+    output_by_name = borrow_str_split_channels(col, stream);
+  }
+  if (!output_by_name.empty()) {
+    tree.nodes[n].meta = leaf_meta::none{};
+  } else {
+    // For identity compressor on keys_chars, convert to UINT8 first.
+    cudf::column_view col_to_compress = col;
+    std::unique_ptr<cudf::column> temp_col;
+    if (node.op == "identity" && is_keys_chars_path(path)) {
+      temp_col = copy_column_view_as_uint8(col, stream, mr);
+      if (!temp_col) {
+        set_error("failed to convert keys_chars to UINT8");
+        return;
+      }
+      col_to_compress = temp_col->view();
+    }
+
+    repr = compressor->compress(col_to_compress, stream, mr);
+    // Single-stream mode: sync so async compressors complete before we read
+    // output column views/sizes.
+    cudaStreamSynchronize(stream.get());
+    if (!repr) {
+      set_error("compressor '" + node.op + "' returned null representation");
       return;
     }
-    col_to_compress = temp_col->view();
-  }
+    // Capture decode metadata now, before the rep is moved or dropped.
+    // This is the only safe window — for ops like ANS/Bitcomp the repr is
+    // NOT placed onto the tree node; it stays in reprs_by_input until its
+    // consumers release it and then is freed. node.meta persists and carries
+    // uncompressed_size / original_type_id / algorithm to the decode path.
+    tree.nodes[n].meta = repr->describe_meta();
+    publish_dictionary_key_width_hint(n, *repr);
 
-  auto repr = compressor->compress(col_to_compress, stream, mr);
-  // Single-stream mode: sync so async compressors complete before we read
-  // output column views/sizes.
-  cudaStreamSynchronize(stream.get());
-  if (!repr) {
-    set_error("compressor '" + node.op + "' returned null representation");
-    return;
-  }
-  // Capture decode metadata now, before the rep is moved or dropped.
-  // This is the only safe window — for ops like ANS/Bitcomp the repr is
-  // NOT placed onto the tree node; it stays in reprs_by_input until its
-  // consumers release it and then is freed. node.meta persists and carries
-  // uncompressed_size / original_type_id / algorithm to the decode path.
-  tree.nodes[n].meta = repr->describe_meta();
-  publish_dictionary_key_width_hint(n, *repr);
+    if (node.output_names.empty()) {
+      release_column(input_val);
+      // No declared output: the whole rep becomes this node's own rep (place sees
+      // the node consuming input_val and stores it on tree.nodes[n].rep).
+      place(n, input_val, path, std::move(repr));
+      return;
+    }
 
-  if (node.output_names.empty()) {
-    release_column(input_val);
-    // No declared output: the whole rep becomes this node's own rep (place sees
-    // the node consuming input_val and stores it on tree.nodes[n].rep).
-    place(n, input_val, path, std::move(repr));
-    return;
+    for (auto const& output : repr->named_channels(stream))
+      output_by_name.emplace(output.name, output.view);
   }
-
-  auto outputs = repr->named_channels(stream);
-  std::unordered_map<std::string, cudf::column_view> output_by_name;
-  output_by_name.reserve(outputs.size());
-  for (auto const& output : outputs)
-    output_by_name.emplace(output.name, output.view);
 
   size_t pending = 0;
   std::vector<ValueId> to_recurse;
@@ -565,8 +596,10 @@ void CompressWalk::emit_generic_node(NodeId n, cudf::column_view col)
             output_path,
             std::make_unique<identity_compressed_representation>(std::move(leaf_col)));
     } else {
-      ++pending;
-      col_to_repr_key[output_val] = repr_key;
+      if (repr) {
+        ++pending;
+        col_to_repr_key[output_val] = repr_key;
+      }
       to_recurse.push_back(output_val);
     }
   }
@@ -579,8 +612,9 @@ void CompressWalk::emit_generic_node(NodeId n, cudf::column_view col)
     repr_pending[repr_key] = pending;
   }
   // The input column is fully consumed (compress already ran + synced and all
-  // output views derive from `repr`, not the input); release it now so an
-  // upstream rep it backed can be freed before we descend.
+  // output views derive from `repr`, or from the walk's input, which outlives
+  // the walk); release it now so an upstream rep it backed can be freed before
+  // we descend.
   release_column(input_val);
   for (auto const& output_val : to_recurse) {
     if (failed) return;
