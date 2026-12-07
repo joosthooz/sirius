@@ -357,7 +357,10 @@ static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
 //     divisor), decoded as chunk_min + divisor * residual. Buffers bind by name, so a
 //     v15 reader would load the channel, never apply it, and silently decode wrong
 //     values; the exact version match is what makes it reject the payload instead.
-static constexpr std::uint8_t kVersion = 16;
+//
+// 17: a column dtype may be DICTIONARY32 (type tag 25), a dictionary-encoded string
+//     column whose plan is rooted at `dictionary`; it decodes back to DICTIONARY32.
+static constexpr std::uint8_t kVersion = 17;
 
 // Per-column validity record, written right after num_rows:
 //
